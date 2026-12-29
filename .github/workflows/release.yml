@@ -1,34 +1,409 @@
 name: Release
-on: [workflow_dispatch] # Manual trigger
-
-permissions:
-  contents: write
-
+on:
+  workflow_dispatch: 
+    inputs:
+      release_type:
+        description: "Release channel"
+        type: choice
+        default: release
+        options:
+          - release
+          - beta
+          - alpha
+      dry_run:
+        description: "Dry run (log instead of publishing/posting publicly)"
+        type: boolean
+        default: false
+      publish_modrinth:
+        description: "Publish to Modrinth"
+        type: boolean
+        default: true
+      publish_curseforge:
+        description: "Publish to CurseForge"
+        type: boolean
+        default: true
+  
 jobs:
-  build:
+  prepare:
+    name: Prepare
     runs-on: ubuntu-latest
-    container:
-      image: mcr.microsoft.com/openjdk/jdk:21-ubuntu
-      options: --user root
+    outputs:
+      version: ${{ steps.props.outputs.version }}
+      mc_version: ${{ steps.props.outputs.mc_version }}
+      java_version: ${{ steps.props.outputs.java_version }}
+      mod_name: ${{ steps.props.outputs.mod_name }}
+      full_version: ${{ steps.props.outputs.full_version }}
+      tag_name: ${{ steps.props.outputs.tag_name }}
     steps:
-      - name: Checkout sources
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Read gradle.properties
+        id: props
+        run: |
+          prop() {
+            awk -F= -v k="$1" '$1 == k { sub(/^[^=]*=/, ""); gsub(/\r/, ""); print; exit }' gradle.properties
+          }
+
+          VERSION=$(prop version)
+          MC_VERSION=$(prop minecraft_version)
+          JAVA_VERSION=$(prop java_version)
+          MOD_NAME=$(prop mod_name)
+
+          if [ -z "$VERSION" ] || [ -z "$MC_VERSION" ]; then
+            echo "::error::Failed to read version or minecraft_version from gradle.properties"
+            exit 1
+          fi
+
+          FULL_VERSION="${VERSION}+mc${MC_VERSION}"
+          TAG_NAME="mc${MC_VERSION}-${VERSION}"
+
+          {
+            echo "version=${VERSION}"
+            echo "mc_version=${MC_VERSION}"
+            echo "java_version=${JAVA_VERSION}"
+            echo "mod_name=${MOD_NAME}"
+            echo "full_version=${FULL_VERSION}"
+            echo "tag_name=${TAG_NAME}"
+          } >> "$GITHUB_OUTPUT"
+
+          if git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+            if [ "${{ inputs.dry_run }}" = "true" ]; then
+              echo "::warning::Tag $TAG_NAME already exists (continuing due to dry_run)"
+            else
+              echo "::error::Tag $TAG_NAME already exists!"
+              exit 1
+            fi
+          fi
+  build:
+    name: Build (${{ matrix.loader }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        loader: [fabric, neoforge]
+    steps:
+      - name: Checkout
         uses: actions/checkout@v6
+
       - name: Setup Java
         uses: actions/setup-java@v5
         with:
           distribution: 'temurin'
           java-version: 21
-          cache: gradle
+
       - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
+        uses: gradle/actions/setup-gradle@v6
+
       - name: Make Gradle Wrapper Executable
         run: chmod +x ./gradlew
-      - name: Execute Gradle build
-        run: ./gradlew build
-      - name: Publish mods
-        run: ./gradlew publishMods
+
+      - name: Build
+        run: ./gradlew ${{ matrix.loader }}:build
+
+      - name: Upload ${{ matrix.loader }} JAR
+        uses: actions/upload-artifact@v4
+        with:
+          name: sable-${{ matrix.loader }}
+          path: ${{ matrix.loader }}/build/libs/sable-${{ matrix.loader }}-${{ needs.prepare.outputs.mc_version }}-${{ needs.prepare.outputs.version }}.jar
+          if-no-files-found: error
+
+  test:
+    name: Run GameTests (neoforge)
+    needs: [prepare, build]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: 21
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Make Gradle Wrapper Executable
+        run: chmod +x ./gradlew
+
+      - name: Run GameTests (neoforge)
+        run: ./gradlew :neoforge:runGameTest
+  
+  notify-ready:
+    name: Notify Discord
+    needs: [prepare, test]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Send review message to Discord
         env:
-          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
-          CURSEFORGE_API_KEY: ${{ secrets.CURSEFORGE_API_KEY }}
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          MODRINTH_TOKEN: ${{ secrets.MODRINTH_TOKEN }}
+          WEBHOOK_URL: ${{ secrets.DEV_DISCORD_WEBHOOK }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MC_VERSION: ${{ needs.prepare.outputs.mc_version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          PREFIX=""
+          [ "$DRY_RUN" = "true" ] && PREFIX="DRY RUN "
+          CHANGELOG=$(cat changelog.md)
+
+          CONTENT=$(cat <<EOF
+          ## ${PREFIX}Release workflow awaiting approval
+          Version: ${VERSION} (mc${MC_VERSION})
+          Channel: ${{ inputs.release_type }}
+          <${RUN_URL}>
+
+          # Sable release ${VERSION}
+          ${CHANGELOG}
+          EOF
+          )
+
+          PAYLOAD=$(jq -n --arg content "$CONTENT" '{content: $content}')
+          curl -fsSL -H "Content-Type: application/json" -X POST "$WEBHOOK_URL" -d "$PAYLOAD"
+
+  approve:
+    name: Await Approval
+    needs: notify-ready
+    runs-on: ubuntu-latest
+    environment: release-approval
+    steps:
+      - run: echo "Release approved!"
+
+  publish-modrinth:
+    name: Publish to Modrinth (${{ matrix.loader }})
+    needs: [prepare, build, approve]
+    if: ${{ inputs.publish_modrinth }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - loader: fabric
+            loader_name: Fabric
+            deps: |
+              fabric-api
+              forge-config-api-port (embedded)
+              veil (embedded)
+              imguimc (optional)
+          - loader: neoforge
+            loader_name: NeoForge
+            deps: |
+              create (optional)
+              veil (embedded)
+              imguimc (optional)
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: sable-${{ matrix.loader }}
+          path: jars/
+
+      - name: Dry Run Logging
+        if: inputs.dry_run
+        run: |
+          echo "DRY RUN Would publish to Modrinth:"
+          echo "Name:    ${{ needs.prepare.outputs.mod_name }} ${{ matrix.loader_name }} ${{ needs.prepare.outputs.version }} for mc${{ needs.prepare.outputs.mc_version }}"
+          echo "Version: ${{ needs.prepare.outputs.full_version }}"
+          ls -lh jars/*.jar
+
+      - name: Publish to Modrinth
+        if: ${{ !inputs.dry_run }}
+        uses: Kir-Antipov/mc-publish@v3.3
+        with:
+          modrinth-id: T9PomCSv
+          modrinth-token: ${{ secrets.MODRINTH_TOKEN }}
+          files: jars/*.jar
+          name: ${{ needs.prepare.outputs.mod_name }} ${{ matrix.loader_name }} ${{ needs.prepare.outputs.version }} for mc${{ needs.prepare.outputs.mc_version }}
+          version: ${{ needs.prepare.outputs.full_version }}
+          version-type: ${{ inputs.release_type }}
+          changelog-file: changelog.md
+          loaders: ${{ matrix.loader }}
+          game-versions: ${{ needs.prepare.outputs.mc_version }}
+          dependencies: ${{ matrix.deps }}
+
+  publish-curseforge:
+    name: Publish to CurseForge (${{ matrix.loader }})
+    needs: [prepare, build, approve]
+    if: ${{ inputs.publish_curseforge }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - loader: fabric
+            loader_name: Fabric
+            deps: |
+              fabric-api
+              forge-config-api-port (embedded)
+              veil-lib (embedded)
+              imguimc (optional)
+          - loader: neoforge
+            loader_name: NeoForge
+            deps: |
+              create (optional)
+              veil-lib (embedded)
+              imguimc (optional)
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: sable-${{ matrix.loader }}
+          path: jars/
+
+      - name: Dry run preview
+        if: inputs.dry_run
+        run: |
+          echo "DRY RUN Would publish to CurseForge (1312371):"
+          echo "Name:    ${{ needs.prepare.outputs.mod_name }} ${{ matrix.loader_name }} ${{ needs.prepare.outputs.version }} for mc${{ needs.prepare.outputs.mc_version }}"
+          echo "Version: ${{ needs.prepare.outputs.full_version }}"
+          ls -lh jars/*.jar
+
+      - name: Publish to CurseForge
+        if: ${{ !inputs.dry_run }}
+        uses: Kir-Antipov/mc-publish@v3.3
+        with:
+          curseforge-id: "1312371"
+          curseforge-token: ${{ secrets.CURSEFORGE_API_KEY }}
+          files: jars/*.jar
+          name: ${{ needs.prepare.outputs.mod_name }} ${{ matrix.loader_name }} ${{ needs.prepare.outputs.version }} for mc${{ needs.prepare.outputs.mc_version }}
+          version: ${{ needs.prepare.outputs.full_version }}
+          version-type: ${{ inputs.release_type }}
+          changelog-file: changelog.md
+          loaders: ${{ matrix.loader }}
+          game-versions: ${{ needs.prepare.outputs.mc_version }}
+          dependencies: ${{ matrix.deps }}
+
+  publish-github:
+    name: Publish GitHub Release
+    needs: [prepare, build, approve]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sable-*
+          merge-multiple: true
+          path: all-jars/
+
+      - name: Dry Run Logging
+        if: inputs.dry_run
+        run: |
+          echo "DRY RUN Would create GitHub Release: ${{ needs.prepare.outputs.tag_name }}"
+          ls -lh all-jars/*.jar
+
+      - name: GitHub Release
+        if: ${{ !inputs.dry_run }}
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.prepare.outputs.tag_name }}
+          name: Sable ${{ needs.prepare.outputs.version }} for mc${{ needs.prepare.outputs.mc_version }}
+          body_path: changelog.md
+          files: all-jars/*.jar
+          prerelease: ${{ inputs.release_type != 'release' }}
+          
+  announce-patch-discord:
+    name: Announce on Discord
+    needs: [prepare, publish-modrinth, publish-curseforge, publish-github]
+    if: |
+      always() &&
+      needs.publish-github.result == 'success' &&
+      needs.publish-modrinth.result != 'failure' &&
+      needs.publish-modrinth.result != 'cancelled' &&
+      needs.publish-curseforge.result != 'failure' &&
+      needs.publish-curseforge.result != 'cancelled'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Post release announcement
+        env:
+          WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          CHANGELOG=$(cat changelog.md)
+
+          CONTENT=$(cat <<EOF
+          # Sable release ${VERSION}
+          ${CHANGELOG}
+          Modrinth: https://modrinth.com/mod/sable
+          CurseForge: <https://www.curseforge.com/minecraft/mc-mods/sable>
+          EOF
+          )
+
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "DRY RUN Would post to Discord:"
+            echo "$CONTENT"
+            exit 0
+          fi
+
+          PAYLOAD=$(jq -n \
+            --arg user "Sable Updates" \
+            --arg avatar "https://cdn.modrinth.com/data/T9PomCSv/8c0a8c64c9a5a8d446d0aa23d244cb9b52314a1d.png" \
+            --arg content "$CONTENT" \
+            '{username: $user, avatar_url: $avatar, content: $content}')
+
+          curl -fsSL -H "Content-Type: application/json" -X POST "$WEBHOOK_URL" -d "$PAYLOAD"
+  
+  notify-success:
+    name: Notify on Success
+    needs: [prepare, publish-modrinth, publish-curseforge, publish-github]
+    if: |
+      always() &&
+      needs.publish-github.result == 'success' &&
+      needs.publish-modrinth.result != 'failure' &&
+      needs.publish-modrinth.result != 'cancelled' &&
+      needs.publish-curseforge.result != 'failure' &&
+      needs.publish-curseforge.result != 'cancelled'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Post release announcement to dev discord
+        env:
+          WEBHOOK_URL: ${{ secrets.DEV_DISCORD_WEBHOOK }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          PREFIX=""
+          [ "$DRY_RUN" = "true" ] && PREFIX="DRY RUN "
+
+          CONTENT=$(cat <<EOF
+          # ${PREFIX}Sable release ${VERSION} COMPLETED :white_check_mark: :white_check_mark: :white_check_mark: :white_check_mark: 
+          Modrinth: https://modrinth.com/mod/sable
+          CurseForge: <https://www.curseforge.com/minecraft/mc-mods/sable>
+          EOF
+          )
+
+          PAYLOAD=$(jq -n --arg content "$CONTENT" '{content: $content}')
+          curl -fsSL -H "Content-Type: application/json" -X POST "$WEBHOOK_URL" -d "$PAYLOAD"
+
+  notify-failure:
+    name: Alert on Failure
+    needs: [prepare, build, test, publish-modrinth, publish-curseforge, publish-github, announce-patch-discord]
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Alert dev Discord
+        env:
+          WEBHOOK_URL: ${{ secrets.DEV_DISCORD_WEBHOOK }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          MC_VERSION: ${{ needs.prepare.outputs.mc_version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          PREFIX=""
+          [ "$DRY_RUN" = "true" ] && PREFIX="DRY RUN "
+
+          CONTENT=$(cat <<EOF
+          ## ${PREFIX}Release workflow failed :x: :x: :x: :x: :rotating_light: :rotating_light: :rotating_light: :rotating_light: 
+          Version: ${VERSION} (mc${MC_VERSION})
+          <${RUN_URL}>
+          EOF
+          )
+
+          PAYLOAD=$(jq -n --arg content "$CONTENT" '{content: $content}')
+          curl -fsSL -H "Content-Type: application/json" -X POST "$WEBHOOK_URL" -d "$PAYLOAD"
